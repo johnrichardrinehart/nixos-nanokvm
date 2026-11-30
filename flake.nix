@@ -83,7 +83,6 @@
             ./modules/ssh.nix
             ./modules/mixos-fixes.nix
             ./modules/display.nix
-            { nanokvm.display.version = self.shortRev or self.dirtyShortRev or "dev"; }
             ./modules/kvm.nix
           ]
           ++ modules;
@@ -101,7 +100,15 @@
         buildSystem:
         nanokvmSystem {
           inherit buildSystem;
-          modules = [ ./configuration.nix ];
+          modules = [
+            ./configuration.nix
+            {
+              nanokvm.source = {
+                repository = "github.com/johnrichardrinehart/nixos-nanokvm";
+                revision = self.rev or self.dirtyRev or null;
+              };
+            }
+          ];
         }
       );
       pkgsFor = system: nixpkgs.legacyPackages.${system};

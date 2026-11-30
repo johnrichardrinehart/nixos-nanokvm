@@ -12,15 +12,28 @@ let
   slotSizeMiB = 64;
   layout = import ../lib/layout.nix { inherit disk slotSizeMiB; };
 
-  # Stand-in slot image: any bytes work, the tool never mounts slots.
-  slot = hostPkgs.runCommand "nanokvm-test-slot" { nativeBuildInputs = [ hostPkgs.zstd ]; } ''
-    mkdir $out
-    head -c 3000000 /dev/urandom > slot.img
-    zstd -q slot.img -o $out/slot.img.zst
-    sha256sum $out/slot.img.zst | cut -d' ' -f1 > $out/sha256
-    sha256sum slot.img | cut -d' ' -f1 > $out/raw-sha256
-    stat -c %s slot.img > $out/size
-  '';
+  # Stand-in slot image: a FAT image as the build makes it (`mkfs.vfat -C`),
+  # so `nanokvm-ab record-booted` finds its size in the boot sector; the
+  # tool never mounts slots.
+  slot =
+    hostPkgs.runCommand "nanokvm-test-slot"
+      {
+        nativeBuildInputs = with hostPkgs; [
+          zstd
+          dosfstools
+          mtools
+        ];
+      }
+      ''
+        mkdir $out
+        mkfs.vfat -C -F 32 slot.img 40960
+        head -c 3000000 /dev/urandom > payload
+        mcopy -i slot.img payload ::payload
+        zstd -q slot.img -o $out/slot.img.zst
+        sha256sum $out/slot.img.zst | cut -d' ' -f1 > $out/sha256
+        sha256sum slot.img | cut -d' ' -f1 > $out/raw-sha256
+        stat -c %s slot.img > $out/size
+      '';
 
   # Card image with 512 MiB unpartitioned at the end, so /state can grow.
   mkDisk =
@@ -153,11 +166,11 @@ in
     on_a = "nanokvm.slot=a nanokvm.trial=0"
     sha = meta("sha256")
     sizes = f"--raw-sha256 {meta('raw-sha256')} --size {meta('size')}"
-    write = f"write --sha256 {sha} {sizes} < /tmp/slot.img.zst"
+    write = f"write --sha256 {sha} {sizes} --system sys1 < /tmp/slot.img.zst"
     slot_b_sha = f"head -c {meta('size')} /dev/vda3 | sha256sum | cut -d' ' -f1"
 
     with subtest("a corrupted stream is rejected and the slot left unbootable"):
-        ab_fails(on_a, f"write --sha256 {'0' * 64} {sizes} < /tmp/slot.img.zst", "boot1")
+        ab_fails(on_a, f"write --sha256 {'0' * 64} {sizes} --system sys1 < /tmp/slot.img.zst", "boot1")
         fresh.succeed("test \"$(head -c 1048576 /dev/vda3 | tr -d '\\0' | wc -c)\" = 0")
         ab_fails(on_a, "arm", "boot1")
 
@@ -175,7 +188,7 @@ in
     with subtest("an unconfirmed trial refuses to overwrite the committed slot"):
         ab_fails(trial_b, write, "boot2")
         s = status(trial_b, "boot2")
-        assert (s["booted"], s["trial"], s["committed"], s["image"]) == ("b", "1", "0", sha), s
+        assert (s["booted"], s["trial"], s["committed"], s["image"]) == ("b", "1", "0", meta("raw-sha256")), s
 
     with subtest("commit after the health check makes the trial slot active"):
         fresh.succeed("touch /tmp/boot2/healthy")
@@ -205,6 +218,28 @@ in
         ab(on_b, "boot-verify", "boot6")
         s = status(on_b, "boot6")
         assert (s["boots"], s["active"], s["failed"], s["env"]) == ("0", "b", "a", "ok"), s
+
+    with subtest("a boot reports the record of its own system only"):
+        assert status(f"{on_b} nanokvm.system=sys1", "boot7")["image"] == meta("raw-sha256")
+        assert status(f"{on_b} nanokvm.system=sys2", "boot7")["image"] == "unknown"
+
+    with subtest("a boot without a record of its system reads its slot once"):
+        ab(f"{on_b} nanokvm.system=sys2", "record-booted", "boot7")
+        assert status(f"{on_b} nanokvm.system=sys2", "boot7")["image"] == meta("raw-sha256")
+        # Change the slot behind the record (as fastboot would): the same
+        # system keeps its record and reads nothing; another one re-reads.
+        fresh.succeed("printf x | dd of=/dev/vda3 bs=1 seek=8388608 conv=notrunc,fsync 2>/dev/null")
+        ab(f"{on_b} nanokvm.system=sys2", "record-booted", "boot8")
+        assert status(f"{on_b} nanokvm.system=sys2", "boot8")["image"] == meta("raw-sha256")
+        ab(f"{on_b} nanokvm.system=sys3", "record-booted", "boot8")
+        changed = fresh.succeed(slot_b_sha).strip()
+        assert changed != meta("raw-sha256")
+        assert status(f"{on_b} nanokvm.system=sys3", "boot8")["image"] == changed
+
+    with subtest("a slot without a FAT image gets no record"):
+        fresh.succeed("dd if=/dev/zero of=/dev/vda2 bs=1M count=1 conv=fsync 2>/dev/null")
+        ab_fails("nanokvm.slot=a nanokvm.trial=0 nanokvm.system=sys9", "record-booted", "boot9")
+        assert status("nanokvm.slot=a nanokvm.trial=0 nanokvm.system=sys9", "boot9")["image"] == "unknown"
 
     with subtest("root logs in over SSH with an authorized key"):
         fresh.wait_until_succeeds("pidof dropbear")

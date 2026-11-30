@@ -29,7 +29,15 @@ in
     };
     version = lib.mkOption {
       type = lib.types.str;
-      default = "dev";
+      default =
+        let
+          rev = config.nanokvm.source.revision;
+        in
+        if rev == null then
+          "dev"
+        else
+          lib.substring 0 7 rev + lib.optionalString (lib.hasSuffix "-dirty" rev) "-dirty";
+      defaultText = lib.literalMD "the first 7 characters of `nanokvm.source.revision`, else `dev`";
       description = "Build identifier shown on the splash screen.";
     };
     logo = lib.mkOption {

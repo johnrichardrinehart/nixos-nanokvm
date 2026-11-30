@@ -238,6 +238,23 @@ in
       default = "nanokvm";
     };
 
+    # Built into the image: /etc/os-release (NANOKVM_SOURCE_REPOSITORY,
+    # NANOKVM_SOURCE_REVISION) and the splash screen (display.version).
+    source = {
+      repository = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "github.com/acme/kvm-site";
+        description = "The repository of the site configuration that built the image.";
+      };
+      revision = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = lib.literalExpression "self.rev or self.dirtyRev or null";
+        description = "The revision (git commit) of that repository.";
+      };
+    };
+
     h264Encoder.enable = lib.mkEnableOption ''
       the Coda980 H.264 encoder. Builds Sipeed's proprietary encoder
       firmware (extracted from their factory image) into the kernel
@@ -272,6 +289,11 @@ in
     };
 
     etc.hostname.source = pkgs.writeText "hostname" "${cfg.hostName}\n";
+
+    mixos.osRelease = lib.filterAttrs (_: v: v != null) {
+      NANOKVM_SOURCE_REPOSITORY = cfg.source.repository;
+      NANOKVM_SOURCE_REVISION = cfg.source.revision;
+    };
 
     # mixos runs busybox ntpd when /etc/ntp.conf exists. Its event script
     # keeps /run/ntp-synced only while ntpd reports a stratum below 16

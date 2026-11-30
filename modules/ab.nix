@@ -132,6 +132,24 @@ let
     exec ${formatData}
   '';
 
+  # Names the contents of a slot on the kernel command line: the system, its
+  # device tree and the rest of the command line. A slot's record of its
+  # image's SHA-256 carries it, so a boot reads its slot only when no record
+  # of this system exists (`nanokvm-ab record-booted`).
+  systemToken = builtins.substring 0 32 (
+    builtins.hashString "sha256" (
+      builtins.unsafeDiscardStringContext (
+        lib.concatStringsSep " " (
+          [
+            "${config.system.build.toplevel}"
+            "${cfg.fdt}"
+          ]
+          ++ cfg.kernelParams
+        )
+      )
+    )
+  );
+
   extlinuxConf = pkgs.writeText "extlinux.conf" ''
     DEFAULT nanokvm
     TIMEOUT 10
@@ -139,7 +157,7 @@ let
       LINUX /Image
       INITRD /initrd
       FDT /sg2002.dtb
-      APPEND ${lib.concatStringsSep " " cfg.kernelParams}
+      APPEND ${lib.concatStringsSep " " cfg.kernelParams} nanokvm.system=${systemToken}
   '';
 
   bootFiles = pkgs.runCommand "nanokvm-boot-files" { } ''
@@ -169,7 +187,8 @@ let
         mcopy -i $out -s -p ${bootFiles}/* ::
       '';
 
-  # What deploys transfer: compressed slot image plus its hashes.
+  # What deploys transfer: compressed slot image plus its hashes and the
+  # token of its system.
   slot =
     pkgs.buildPackages.runCommand "nanokvm-slot" { nativeBuildInputs = [ pkgs.buildPackages.zstd ]; }
       ''
@@ -178,6 +197,7 @@ let
         sha256sum $out/slot.img.zst | cut -d' ' -f1 > $out/sha256
         sha256sum ${slotImage} | cut -d' ' -f1 > $out/raw-sha256
         stat -L -c %s ${slotImage} > $out/size
+        echo ${systemToken} > $out/system
       '';
 
   sdImage =
@@ -332,6 +352,10 @@ in
       nanokvm-ab-trial-deadline = {
         action = "once";
         process = "${tool}/bin/nanokvm-ab trial-deadline";
+      };
+      nanokvm-ab-record-booted = {
+        action = "once";
+        process = "${tool}/bin/nanokvm-ab record-booted";
       };
     };
 

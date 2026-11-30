@@ -12,9 +12,10 @@ usage() {
 usage: nanokvm-ab <command> [args]
 
   status                        print slot and environment state (key=value)
-  write --sha256 HEX --raw-sha256 HEX --size BYTES
+  write --sha256 HEX --raw-sha256 HEX --size BYTES --system TOKEN
                                 write a zstd-compressed slot image from stdin
-                                into the inactive slot
+                                into the inactive slot (TOKEN: its
+                                nanokvm.system= kernel argument)
   arm [--tries N]               boot the inactive slot on trial (default $AB_MAX_TRIES)
   commit                        accept the running trial slot (or record a
                                 trial that never booted)
@@ -23,6 +24,8 @@ usage: nanokvm-ab <command> [args]
   request-wipe-data             reformat /data (the state partition) on the next boot
   boot-verify                   boot-time health check (init entry)
   trial-deadline                reboot an unconfirmed trial (init entry)
+  record-booted                 record the SHA-256 of the booted slot's image
+                                unless this system has a record (init entry)
 EOF
   exit 2
 }
@@ -152,8 +155,38 @@ env_store() {
   ENV_STATE=ok
 }
 
+# A slot's record ($RECORDS/slot-<slot>.image): the nanokvm.system= token of
+# its image and the SHA-256 of the image (uncompressed, as written).
+# Prints the SHA-256 of slot $1, or "unknown" without a record or when $2 (a
+# token) is given and the record is of another system.
 slot_record() {
-  cat "$RECORDS/slot-$1.sha256" 2>/dev/null || echo unknown
+  rec_file="$RECORDS/slot-$1.image"
+  rec_sha="$(sed -n 's/^sha256=//p' "$rec_file" 2>/dev/null)"
+  if [ -z "$rec_sha" ] || { [ -n "${2:-}" ] && [ "$(sed -n 's/^system=//p' "$rec_file")" != "$2" ]; }; then
+    echo unknown
+  else
+    echo "$rec_sha"
+  fi
+}
+
+# Records image $3 of system $2 for slot $1.
+record_write() {
+  mkdir -p "$RECORDS"
+  printf 'system=%s\nsha256=%s\n' "$2" "$3" >"$RECORDS/slot-$1.image.tmp"
+  mv "$RECORDS/slot-$1.image.tmp" "$RECORDS/slot-$1.image"
+  sync
+}
+
+# The size in bytes of the FAT file system at the start of device $1 (from
+# its boot sector): a slot image is exactly its file system (mkfs.vfat -C).
+# Fails without a FAT boot sector.
+fat_size() {
+  [ "$(od -An -tx1 -j510 -N2 "$1" | tr -d ' \n')" = 55aa ] || return 1
+  fat_bps="$(od -An -tu2 -j11 -N2 "$1" | tr -d ' \n')"
+  fat_sectors="$(od -An -tu2 -j19 -N2 "$1" | tr -d ' \n')"
+  [ "$fat_sectors" != 0 ] || fat_sectors="$(od -An -tu4 -j32 -N4 "$1" | tr -d ' \n')"
+  [ "${fat_bps:-0}" -gt 0 ] && [ "${fat_sectors:-0}" -gt 0 ] || return 1
+  echo $((fat_bps * fat_sectors))
 }
 
 cmd_status() {
@@ -176,7 +209,8 @@ failed=$ab_failed
 wipe=$ab_wipe
 boots=$ab_boots
 env=$ENV_STATE
-image=$(slot_record "${booted:-none}")
+system=$(cmdline_get nanokvm.system)
+image=$(slot_record "${booted:-none}" "$(cmdline_get nanokvm.system)")
 boot_id=$(cat /proc/sys/kernel/random/boot_id)
 EOF
 }
@@ -185,15 +219,17 @@ cmd_write() {
   sha=""
   raw_sha=""
   size=""
+  system=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --sha256) sha="$2"; shift 2 ;;
       --raw-sha256) raw_sha="$2"; shift 2 ;;
       --size) size="$2"; shift 2 ;;
+      --system) system="$2"; shift 2 ;;
       *) usage ;;
     esac
   done
-  [ -n "$sha" ] && [ -n "$raw_sha" ] && [ -n "$size" ] || usage
+  [ -n "$sha" ] && [ -n "$raw_sha" ] && [ -n "$size" ] && [ -n "$system" ] || usage
 
   booted="$(booted_slot)"
   env_load
@@ -211,7 +247,7 @@ cmd_write() {
     ab_tries=0
     env_store
   fi
-  rm -f "$RECORDS/slot-$target.sha256"
+  rm -f "$RECORDS/slot-$target.image" "$RECORDS/slot-$target.sha256"
   dd if=/dev/zero of="$dev" bs=1M count=1 conv=fsync 2>/dev/null
 
   fifo="$STATE_DIR/stream.fifo"
@@ -236,9 +272,7 @@ cmd_write() {
     die "read-back checksum mismatch on $dev: expected $raw_sha, found $written"
   fi
 
-  mkdir -p "$RECORDS"
-  echo "$sha" >"$RECORDS/slot-$target.sha256"
-  sync
+  record_write "$target" "$system" "$raw_sha"
   echo "slot=$target"
 }
 
@@ -382,6 +416,22 @@ cmd_trial_deadline() {
   fi
 }
 
+# A deploy records the image it writes; a flashed card, a slot written over
+# fastboot and a wiped /state leave the booted slot without a record of its
+# system. Then this reads the slot once and records it, so every later boot
+# of the same image finds the record and reads nothing.
+cmd_record_booted() {
+  booted="$(booted_slot)"
+  system="$(cmdline_get nanokvm.system)"
+  [ -n "$system" ] || die "kernel command line has no nanokvm.system"
+  [ "$(slot_record "$booted" "$system")" = unknown ] || return 0
+  dev="$(slot_dev "$booted")"
+  size="$(fat_size "$dev")" || die "slot $booted ($dev) holds no FAT image"
+  log "recording the image of slot $booted ($size bytes)"
+  record_write "$booted" "$system" "$(head -c "$size" "$dev" | sha256sum | cut -d' ' -f1)"
+  rm -f "$RECORDS/slot-$booted.sha256"
+}
+
 [ $# -ge 1 ] || usage
 command="$1"
 shift
@@ -395,5 +445,6 @@ case "$command" in
   request-wipe-data) cmd_request_wipe_data ;;
   boot-verify) cmd_boot_verify ;;
   trial-deadline) cmd_trial_deadline ;;
+  record-booted) cmd_record_booted ;;
   *) usage ;;
 esac

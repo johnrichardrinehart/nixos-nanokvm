@@ -169,12 +169,15 @@ runs any U-Boot command.
 nix run .#deploy -- root@nanokvm.local
 ```
 
-1. Checks the device runs its committed slot and not already this image.
+1. Checks the device runs its committed slot and not already this image
+   (`image=` of `nanokvm-ab status`: the SHA-256 of the uncompressed slot
+   image).
 2. Streams the compressed slot image over SSH into the inactive slot. The
    device checks the transfer's SHA-256, writes the slot and reads it back
    against the image's SHA-256.
 3. Arms the slot for `--tries` trial boots (default 3) and reboots.
-4. Waits for SSH, checks the trial slot runs the image and commits it.
+4. Waits for SSH and the trial's `image=`, checks the trial slot runs the
+   image and commits it.
 
 ```mermaid
 stateDiagram-v2
@@ -208,6 +211,14 @@ nanokvm-ab rollback             reject the running trial and reboot
 nanokvm-ab cancel               drop an armed trial
 nanokvm-ab request-wipe-data    reformat /state on the next boot
 ```
+
+`image=` comes from the slot's record in `/state/nanokvm-ab`: the
+SHA-256 of its image and the `nanokvm.system=` token of its kernel command
+line (a hash of the system, the device tree and the command line). A deploy
+writes the record. A slot without a record of the booted system (a flashed
+card, a fastboot write, a wiped `/state`) is read once at boot
+(`nanokvm-ab record-booted`, up to the size in the slot's FAT boot sector);
+later boots of the same system find the record and read nothing.
 
 ## Wiping
 
@@ -366,6 +377,7 @@ panel, and only when they change.
 | `nanokvm.*` | Default | Notes |
 | --- | --- | --- |
 | `hostName` | `nanokvm` | |
+| `source.repository`, `source.revision` | none | the site's repository and revision (`self.rev or self.dirtyRev or null`), in `/etc/os-release` (`NANOKVM_SOURCE_REPOSITORY`, `NANOKVM_SOURCE_REVISION`) and, shortened, on the splash; a new revision is a new image |
 | `authorizedKeys` | none | root's keys built into the image |
 | `rootPassword` | `root` | initial password; `null`: keys only |
 | `h264Encoder.enable` | off | Coda980 driver and Sipeed's firmware |
@@ -383,6 +395,7 @@ panel, and only when they change.
 | `display.brightness` | 255 | OLED contrast, 0–255 |
 | `display.logo` | none | SVG shown for 3 s after the splash (fit into 128×64) |
 | `display.headerIcon` | the project's mark | SVG for the icon of the header bar (9×9) |
+| `display.version` | `source.revision`, 7 characters, else `dev` | the splash screen's build identifier |
 
 | `nanokvm.ab.*` | Default | Notes |
 | --- | --- | --- |

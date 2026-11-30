@@ -1,8 +1,10 @@
 # nanokvm-deploy: write this flake's slot image to a NanoKVM's inactive slot,
 # boot it on trial and commit it once it is reachable again.
 #
-# SLOT_IMAGE, SLOT_SHA256, SLOT_RAW_SHA256, SLOT_SIZE and MAX_TRIES come from
-# the Nix wrapper. NANOKVM_DEPLOY_SSH replaces the ssh binary (tests).
+# SLOT_IMAGE, SLOT_SHA256, SLOT_RAW_SHA256, SLOT_SIZE, SLOT_SYSTEM and
+# MAX_TRIES come from the Nix wrapper. NANOKVM_DEPLOY_SSH replaces the ssh
+# binary (tests). A device reports its image as the SHA-256 of the
+# uncompressed slot image (SLOT_RAW_SHA256).
 
 usage() {
   cat >&2 <<EOF
@@ -20,7 +22,7 @@ options:
   --force          deploy even if the device already runs this image
   -o OPTION        extra ssh option (repeatable)
 
-image:  $SLOT_SHA256
+image:  $SLOT_RAW_SHA256
 EOF
   exit 2
 }
@@ -78,8 +80,8 @@ esac
 if [ "$(field trial "$status")" = 1 ] && [ "$(field committed "$status")" = 0 ]; then
   die "slot $booted on $host is an unconfirmed trial. Commit it ('ssh $host nanokvm-ab commit') or roll it back ('ssh $host nanokvm-ab rollback') first."
 fi
-if [ "$(field image "$status")" = "$SLOT_SHA256" ] && [ "$force" = 0 ] && [ "$wipe" = 0 ]; then
-  say "$host already runs image $SLOT_SHA256 (use --force to redeploy)"
+if [ "$(field image "$status")" = "$SLOT_RAW_SHA256" ] && [ "$force" = 0 ] && [ "$wipe" = 0 ]; then
+  say "$host already runs image $SLOT_RAW_SHA256 (use --force to redeploy)"
   exit 0
 fi
 boot_id="$(field boot_id "$status")"
@@ -87,6 +89,11 @@ if [ "$booted" = a ]; then target=b; else target=a; fi
 
 say "writing slot $target on $host ($(du -Lh "$SLOT_IMAGE" | cut -f1) compressed)"
 write_args=(write --sha256 "$SLOT_SHA256" --raw-sha256 "$SLOT_RAW_SHA256" --size "$SLOT_SIZE")
+# A device without system= in its status runs a nanokvm-ab that predates
+# --system; the image written records itself on its first boot instead.
+if [ -n "$(field system "$status")" ]; then
+  write_args+=(--system "$SLOT_SYSTEM")
+fi
 if command -v pv >/dev/null && [ -t 2 ]; then
   pv "$SLOT_IMAGE" | remote nanokvm-ab "${write_args[@]}"
 else
@@ -104,11 +111,14 @@ fi
 say "rebooting $host into slot $target (trial, $tries tries)"
 remote reboot || true
 
+# Until the trial reports its image: a slot written by an older nanokvm-ab
+# has no record its new system accepts, and records itself after booting.
 deadline=$((SECONDS + timeout))
 while :; do
   sleep 5
   if status="$(remote nanokvm-ab status 2>/dev/null)" \
-    && [ "$(field boot_id "$status")" != "$boot_id" ]; then
+    && [ "$(field boot_id "$status")" != "$boot_id" ] \
+    && { [ "$(field image "$status")" != unknown ] || [ "$(field booted "$status")" != "$target" ]; }; then
     break
   fi
   if [ "$SECONDS" -ge "$deadline" ]; then
@@ -122,13 +132,13 @@ if [ "$booted" != "$target" ] || [ "$(field trial "$status")" != 1 ]; then
   exit 3
 fi
 image="$(field image "$status")"
-if [ "$image" != "$SLOT_SHA256" ]; then
+if [ "$image" != "$SLOT_RAW_SHA256" ]; then
   remote nanokvm-ab rollback || true
-  die "slot $target reports image $image instead of $SLOT_SHA256; rolling back"
+  die "slot $target reports image $image instead of $SLOT_RAW_SHA256; rolling back"
 fi
 
 say "slot $target is up; committing"
 if ! remote nanokvm-ab commit >/dev/null; then
   die "commit failed (health check?). The trial reboots by itself and returns to slot $booted when its tries run out."
 fi
-say "deployed image $SLOT_SHA256 to $host (slot $target)"
+say "deployed image $SLOT_RAW_SHA256 to $host (slot $target)"

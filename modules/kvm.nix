@@ -45,6 +45,12 @@ let
   ++ lib.optionals cfg.c906l.enable [
     "--c906l"
     "${pkgs.callPackage ../pkgs/nanokvm-kvm/c906l { }}/firmware.bin"
+  ]
+  ++ lib.optionals (cfg.basicAuth.user != null && cfg.basicAuth.hashedPassword != null) [
+    "--basic-auth-user"
+    cfg.basicAuth.user
+    "--basic-auth-hash"
+    cfg.basicAuth.hashedPassword
   ];
 in
 {
@@ -76,9 +82,24 @@ in
       type = lib.types.str;
       default = "127.0.0.1";
       description = ''
-        Address the web UI listens on. The UI has no authentication: anyone
-        who reaches it controls the target's keyboard, mouse and power.
+        Address the web UI listens on. Without basicAuth, anyone who reaches
+        it controls the target's keyboard, mouse and power.
       '';
+    };
+    basicAuth = {
+      user = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "HTTP Basic Auth username for the web UI and WebSocket.";
+      };
+      hashedPassword = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = ''
+          crypt(3) password hash (e.g. from `openssl passwd -6`, like NixOS
+          `users.users.<name>.hashedPassword`) for HTTP Basic Auth.
+        '';
+      };
     };
     port = lib.mkOption {
       type = lib.types.port;

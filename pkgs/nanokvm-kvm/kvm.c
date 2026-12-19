@@ -1982,6 +1982,114 @@ static const char *content_type(const char *path)
 	return "application/octet-stream";
 }
 
+static const char *basic_auth_user = NULL;
+static const char *basic_auth_hash = NULL;
+
+static int b64_val(unsigned char ch)
+{
+	if (ch >= 'A' && ch <= 'Z') return ch - 'A';
+	if (ch >= 'a' && ch <= 'z') return ch - 'a' + 26;
+	if (ch >= '0' && ch <= '9') return ch - '0' + 52;
+	if (ch == '+') return 62;
+	if (ch == '/') return 63;
+	return -1;
+}
+
+static int base64_decode(const char *in, size_t in_len, char *out, size_t out_cap)
+{
+	size_t o = 0;
+	for (size_t i = 0; i < in_len; i += 4) {
+		if (i + 3 >= in_len)
+			return -1;
+		int a = b64_val((unsigned char)in[i]);
+		int b = b64_val((unsigned char)in[i + 1]);
+		int c = in[i + 2] == '=' ? 0 : b64_val((unsigned char)in[i + 2]);
+		int d = in[i + 3] == '=' ? 0 : b64_val((unsigned char)in[i + 3]);
+		if (a < 0 || b < 0 || c < 0 || d < 0)
+			return -1;
+		uint32_t v = ((uint32_t)a << 18) | ((uint32_t)b << 12) | ((uint32_t)c << 6) | (uint32_t)d;
+		if (o + 1 >= out_cap)
+			return -1;
+		out[o++] = (char)((v >> 16) & 0xff);
+		if (in[i + 2] != '=') {
+			if (o + 1 >= out_cap)
+				return -1;
+			out[o++] = (char)((v >> 8) & 0xff);
+		}
+		if (in[i + 3] != '=') {
+			if (o + 1 >= out_cap)
+				return -1;
+			out[o++] = (char)(v & 0xff);
+		}
+	}
+	out[o] = 0;
+	return (int)o;
+}
+
+static int consttime_eq(const char *a, const char *b)
+{
+	size_t la = strlen(a), lb = strlen(b);
+	if (la != lb)
+		return 0;
+	unsigned char diff = 0;
+	for (size_t i = 0; i < la; i++)
+		diff |= (unsigned char)a[i] ^ (unsigned char)b[i];
+	return diff == 0;
+}
+
+static int check_basic_auth(const char *req)
+{
+	if (!basic_auth_user || !basic_auth_hash)
+		return 1;
+	const char *hdr = strcasestr(req, "\r\nAuthorization:");
+	if (!hdr)
+		return 0;
+	hdr += 16;
+	while (*hdr == ' ' || *hdr == '\t')
+		hdr++;
+	if (strncasecmp(hdr, "Basic ", 6) != 0)
+		return 0;
+	hdr += 6;
+	while (*hdr == ' ' || *hdr == '\t')
+		hdr++;
+	size_t tok_len = strcspn(hdr, "\r\n ");
+	if (tok_len == 0 || tok_len > 256)
+		return 0;
+	char decoded[256];
+	if (base64_decode(hdr, tok_len, decoded, sizeof decoded) < 0)
+		return 0;
+	char *colon = strchr(decoded, ':');
+	if (!colon)
+		return 0;
+	*colon = 0;
+	const char *user = decoded;
+	const char *pass = colon + 1;
+	if (!consttime_eq(user, basic_auth_user))
+		return 0;
+	char *got = crypt(pass, basic_auth_hash);
+	if (!got)
+		return 0;
+	return consttime_eq(got, basic_auth_hash);
+}
+
+static void http_unauthorized(struct client *c)
+{
+	static const char resp[] =
+		"HTTP/1.1 401 Unauthorized\r\n"
+		"WWW-Authenticate: Basic realm=\"NanoKVM\"\r\n"
+		"Content-Type: text/plain\r\n"
+		"Content-Length: 13\r\n"
+		"Connection: close\r\n\r\n"
+		"unauthorized\n";
+	struct msg *m = msg_new(sizeof resp - 1);
+	if (!m)
+		return;
+	memcpy(msg_payload(m), resp, sizeof resp - 1);
+	m->len = sizeof resp - 1;
+	client_send(c, m);
+	c->closing = 1;
+}
+
 static void http_reply(struct client *c, int code, const char *type, const void *body, size_t len)
 {
 	char head[256];
@@ -2142,6 +2250,11 @@ static int http_input(struct client *c)
 	char method[8], url[128];
 	if (sscanf((char *)c->in, "%7s %127s", method, url) != 2 || strcmp(method, "GET"))
 		return -1;
+	if (!check_basic_auth((char *)c->in)) {
+		http_unauthorized(c);
+		c->in_len = 0;
+		return 0;
+	}
 	char *key = strcasestr((char *)c->in, "\r\nSec-WebSocket-Key:");
 	if (!strcmp(url, "/ws") && key) {
 		key += 20;
@@ -2401,6 +2514,10 @@ int main(int argc, char **argv)
 			addr = v;
 		else if (!strcmp(a, "--atx-config"))
 			atx_config = v;
+		else if (!strcmp(a, "--basic-auth-user"))
+			basic_auth_user = v;
+		else if (!strcmp(a, "--basic-auth-hash"))
+			basic_auth_hash = v;
 		else if (!strcmp(a, "--usb-hold"))
 			usb_hold = v;
 		else if (!strcmp(a, "--usb-watchdog")) {
